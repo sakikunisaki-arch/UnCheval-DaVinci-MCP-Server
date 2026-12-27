@@ -124,7 +124,7 @@ class Pacing(ResolveTest):
                 self.assertIs(server.edit_move_clip(picture.uid, position_sec=1)["ok"], comes)
 
     def test_what_else_has_changed_is_read_after_the_pause(self):
-        """The clip itself is there at once, but the one below it is only cut a moment later."""
+        """Even an unexpected delayed change outside the destination must be reported."""
         timeline = self.timeline(29.97)
         picture, _ = timeline.put_pair(0, 100)
         below = timeline.put("video", 200, 300, name="below")
@@ -132,12 +132,12 @@ class Pacing(ResolveTest):
 
         def cut_late(*args):
             answer = move(*args)
-            goal, below.end = below.end, timeline.start + 300
+            goal = below.end - 10
             self.later.append((self.now + 0.2, lambda: setattr(below, "end", goal)))
             return answer
 
         picture.SetPosition = cut_late
-        answer = server.edit_move_clip(picture.uid, start_frame=timeline.start + 250)
+        answer = server.edit_move_clip(picture.uid, start_frame=timeline.start + 300)
         self.assertIn("'below' on video 1", " ".join(answer["warnings"]))
 
 
@@ -176,7 +176,8 @@ class SideBySide(ResolveTest):
         async def client():
             add = "timeline_manage_track", {"action": "add", "track_type": "video"}
             look = "timeline_get_overview", {}
-            return await asyncio.gather(*(server.mcp.call_tool(*call) for call in (add, look, add, look, add, add)))
+            mcp = server.create_server()
+            return await asyncio.gather(*(mcp.call_tool(*call) for call in (add, look, add, look, add, add)))
 
         self.assertEqual(len(asyncio.run(client())), 6)
         self.assertEqual((len(timeline.tracks["video"]), max(most)), (5, 1))

@@ -9,7 +9,7 @@ This is an independent project. It is not made, endorsed or supported by Blackma
 
 ## Features (made with local LLMs in mind)
 * **Runs offline (stdio)**: it is started directly with the Python in `.venv`, without delays and without network access.
-* **23 flat tools that are hard to call wrongly**: the number of tools, their arguments and the size of their answers are kept small, so that local LLMs can call them correctly.
+* **6 read tools, 23 tools with writes enabled**: the number of tools, their arguments and the size of their answers are kept small, so that local LLMs can call them correctly.
 * **Seconds (`position_sec`) and frames**: placing, moving, trimming and markers work with seconds from the start of the timeline.
 * **Reconnects by itself, structured errors**: it reconnects after DaVinci Resolve was restarted, and errors come as JSON with a reason.
 * **Safeguards**: deleting clips from the media pool needs `confirm=True`. Edits that cannot be done are refused beforehand, and results are read back and reported (see [How edits work](#how-edits-work)).
@@ -28,7 +28,17 @@ uv sync --python 3.12
 
 For UnCheval, put this folder next to the folder of UnCheval and keep its name, `UnCheval-DaVinci-MCP-Server`. The app finds it by itself.
 
-## Tools (23)
+## Access and privacy
+
+The standalone server starts **read-only**. It offers `resolve_get_status`, `mediapool_list_bins`, `mediapool_list_clips`, `timeline_get_overview`, `edit_markers` (only `action="list"`) and `edit_playhead` (without arguments). A model cannot enable writes through a tool call.
+
+To allow editing, add `"RESOLVE_MCP_ALLOW_WRITE": "1"` to this server's existing `env` object in your MCP client configuration and restart the server. Only the exact string `1` enables writes. Remove it or set it to `"0"` and restart to restore read-only access. Updated UnCheval sets it to `"1"` for its chat server by default. You can override it in `mcp_env`.
+
+Grant write access only to trusted clients. A model can supply `confirm=True` itself. The server does not ask for human approval. Even in read-only mode, replies may include project names, clip names, metadata and full local media paths. A client using an external LLM may send those replies to its provider. Check the client's model and data sharing settings before connecting.
+
+**Duplicate the timeline before editing and work on the copy.** We have yet to verify in Resolve that removing silence keeps other tracks in sync and that edits preserve existing speed changes. When using UnCheval, check any speed warnings on still images. We have yet to rule out false warnings in Resolve.
+
+## Tools with writes enabled (23)
 
 ### Status and navigation
 | Tool | What it does |
@@ -60,10 +70,10 @@ For UnCheval, put this folder next to the folder of UnCheval and keep its name, 
 | Tool | What it does |
 | :--- | :--- |
 | `edit_add_clips` | Adds clips from the media pool to the timeline (position, track and source In and Out are optional). Never overwrites |
-| `edit_move_clip` | Moves a clip (seconds or frames, to another track, with its linked clips). Overwrites what is at the new place |
+| `edit_move_clip` | Moves a clip (seconds or frames, to another track, with its linked clips). Refuses occupied destinations |
 | `edit_trim_clip` | Trims the start and end of a clip (seconds or frames, with its linked clips) |
 | `edit_delete_clips` | Deletes only the clips that are named (with ripple if wanted), or closes all gaps |
-| `edit_clip_properties` | Transform (zoom, pan, tilt, rotation), opacity, volume, speed, fades, enabled, color |
+| `edit_clip_properties` | Transform (zoom, pan, tilt, rotation), opacity, volume, fades, enabled, color |
 | `edit_add_transition` | Adds a transition (Cross Dissolve and so on) |
 | `edit_markers` | Adds, deletes and lists markers of the timeline, of clips and of the media pool |
 | `edit_playhead` | Reads or moves the playhead (timecode or seconds, with drop-frame and interlaced timelines) |
@@ -73,11 +83,15 @@ For UnCheval, put this folder next to the folder of UnCheval and keep its name, 
 Resolve sometimes reports success although something else happened. So the server checks before an edit and refuses what cannot be done. After an edit it reads the timeline back and reports differences.
 
 * **Refused**: returns `ok: false` with the reason in `error`. Nothing has changed.
+* **Empty tracks** can return `None`. The server reads the list again and checks the track count and timeline ID. If both reads return `None`, it treats the track as empty only if it still exists and both checks agree. A persistent list failure with otherwise valid metadata can look identical.
+* **Unconfirmed edits** return `ok: false` and `uncertain: true` if an exception occurs after sending a change, including a lost connection. A failed timeline creation with a verified rollback is exempt. The server retries failed readbacks up to twice and never resends the edit. Stop editing and check Resolve before sending another request.
 * **Came out differently**: returns `ok: false` with the position that was asked for and the actual one. What has changed stays as it is.
 * **`warnings`**: the request was carried out, but something else changed too (clips that were overwritten or cut, sound that was left behind, and so on).
 * **Placing**: never overwrites. The picture goes to the track `track_index`, and the sounds go to one track each from that number on. If there is not enough room on any one of them, nothing is placed, and the answer says how much room there is. Without a position, clips go behind the last clip on the tracks they use.
 * **In and Out points**: without a range, a clip is placed from its In to its Out point (all of it, if there are none). Clips whose picture and sound have different In points are refused, because Resolve would place the two apart. Give a range, or place picture and sound separately with `media_type`.
-* **Moving, and trims that extend**: clips at the new place are overwritten, and `warnings` name them.
+* **Moving, and trims that extend**: if another clip would be overwritten, even on a linked track or during an intermediate trim step, the request is refused. Touching edges are allowed.
+* **Speed changes** are temporarily disabled. Supplying a number for `speed_percent` or setting `ripple_on_speed=true` rejects the entire request, including other properties.
+* **Silence removal** checks the target and linked tracks for locks. It compares clip positions and lengths after the edit. Check sync in Resolve, especially on locked tracks. The server cannot verify the exact silent intervals.
 * **Trimming**: linked clips change by the same length. If the sound begins before its picture, that offset stays the same. If there is not enough material, the trim is refused instead of being done in part. Generators such as "Solid Color" and subtitles cannot be trimmed by scripts. Text+ can only be extended by as much as it was shortened.
 * **Deleting**: only the clips in `item_ids` are deleted. To delete linked sound too, add its `item_id`. With `ripple`, the time of the deleted clips is cut out of every track, so titles and music are cut as well.
 * **Closing gaps**: markers move together with the clips. Markers inside a gap move forward by the length that is closed, so they end up on another clip. A marker already on that frame is replaced, and markers that would be before the start of the timeline are lost. `warnings` say which ones.
@@ -109,7 +123,7 @@ These run without Resolve and never connect to it.
 .venv\Scripts\python.exe -m unittest discover -s tests
 ```
 
-`tests/verify_mcp.py` is different: it creates timelines and markers in the **project that is open** in the running Resolve, and deletes them after checking. Always open a project made for testing first.
+`tests/verify_mcp.py` is different: it creates timelines and markers in the **project that is open** in the running Resolve, and deletes them after checking. Always open a project made for testing first. Run it with `RESOLVE_MCP_ALLOW_WRITE=1` in its environment.
 
 ---
 

@@ -40,6 +40,7 @@ class EditCase(ResolveTest):
         self.assertEqual((answer["ok"], answer.get("error_type")), (False, "ValueError"), answer)
         for text in words:
             self.assertIn(text, answer["error"])
+        self.assertNotIn("uncertain", answer)
         self.assertEqual((timeline.project.calls[calls:], timeline.layout), ([], layout))
         return answer["error"]
 
@@ -465,7 +466,124 @@ class Placing(EditCase):
         self.assertEqual(self.calls(timeline), ["AppendToTimeline"])
 
 
+class Safety(EditCase):
+    def test_failed_readback_stops_before_closing_gaps(self):
+        timeline = self.timeline(29.97)
+        shot, _ = timeline.put_pair(10, 20)
+        read = timeline.GetItemListInTrack
+
+        def duplicate(kind, index):
+            items = read(kind, index)
+            return items * 2 if items and timeline.project.calls else items
+
+        timeline.GetItemListInTrack = duplicate
+        answer = server.edit_delete_clips([shot.uid], delete_all_gaps=True)
+        self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+        self.assertEqual(self.calls(timeline), ["DeleteClips"])
+
+    def test_unreadable_lock_on_other_track_prevents_ripple(self):
+        timeline = self.timeline(29.97)
+        shot, sound = timeline.put_pair(10, 20)
+        timeline._add_track("audio")
+        timeline.put("audio", 30, 50, track=2)
+
+        def unreadable(kind, index):
+            if index == 2:
+                raise RuntimeError("offline")
+            return False
+
+        timeline.GetIsTrackLocked = unreadable
+        self.refused(timeline, lambda: server.edit_delete_clips([shot.uid], ripple=True), "lock", "audio 2")
+        self.refused(timeline, lambda: server.edit_ripple_delete_silence(sound.uid), "lock", "audio 2")
+
+    def test_speed_refuses_the_entire_request_before_writing(self):
+        timeline = self.timeline(29.97)
+        picture, _ = timeline.put_pair(0, 100)
+        picture.SetProperties = lambda props: timeline.project.touch("SetProperties") or True
+        for args in ({"speed_percent": 0}, {"speed_percent": 50, "zoom_x": 2}, {"ripple_on_speed": True}):
+            self.refused(timeline, lambda: server.edit_clip_properties(picture.uid, **args), "Speed changes")
+        self.done(server.edit_clip_properties(picture.uid, zoom_x=2, ripple_on_speed=False))
+        self.assertEqual(self.calls(timeline), ["SetProperties"])
+
+    def test_silence_respects_locks_on_the_target_and_links(self):
+        for kind in ("audio", "video"):
+            timeline = self.timeline(29.97)
+            _, sound = timeline.put_pair(0, 100)
+            timeline.lock(kind)
+            self.refused(timeline, lambda: server.edit_ripple_delete_silence(sound.uid), f"Locked: {kind} 1")
+
+    def test_silence_checks_the_result_on_other_tracks(self):
+        timeline = self.timeline(29.97)
+        _, sound = timeline.put_pair(0, 100)
+        other = timeline.put("video", 100, 200, name="next")
+        timeline._add_track("audio")
+        timeline.put("audio", 0, 250, track=2)
+        timeline.lock("audio", 2)
+
+        def ripple(options):
+            timeline.project.touch("RippleDeleteSilence")
+            sound.end -= 10
+            other.end -= 10
+            return True
+
+        sound.RippleDeleteSilence = ripple
+        self.done(server.edit_ripple_delete_silence(sound.uid), "'next' on video 1", "locked tracks: audio 2", "Linked clips")
+        sound.RippleDeleteSilence = lambda options: True
+        self.done(server.edit_ripple_delete_silence(sound.uid), "No change")
+        sound.RippleDeleteSilence = lambda options: False
+        self.failed(server.edit_ripple_delete_silence(sound.uid), "reported failure")
+
+
 class Moving(EditCase):
+    def test_failed_readback_retries_only_the_read(self):
+        for failures in (1, 2, 3):
+            with self.subTest(failures=failures):
+                timeline = self.timeline(29.97)
+                shot = timeline.put("video", 0, 10)
+                read = timeline.GetItemListInTrack
+                attempts = 0
+
+                def flaky(kind, index):
+                    nonlocal attempts
+                    if timeline.project.calls:
+                        attempts += 1
+                        if attempts <= failures:
+                            raise RuntimeError("Resolve busy")
+                    return read(kind, index)
+
+                timeline.GetItemListInTrack = flaky
+                answer = self.move(shot, 100)
+                self.assertEqual(self.calls(timeline), ["SetPosition"])
+                self.assertEqual(timeline.layout["V1"], [(100, 110)])
+                self.assertEqual(attempts, min(3, failures + 1))
+                if failures < 3:
+                    self.done(answer)
+                else:
+                    self.assertFalse(answer["ok"])
+                    self.assertIs(answer["uncertain"], True)
+                    self.assertNotEqual(answer.get("error_type"), "ValueError")
+                    self.assertIn("Resolve", answer["error"])
+
+    def test_unknown_lock_blocks_the_move_before_writing(self):
+        timeline = self.timeline(29.97)
+        picture, _ = timeline.put_pair(0, 10)
+        timeline.GetIsTrackLocked = lambda kind, index: None if kind == "audio" else False
+        self.refused(timeline, lambda: self.move(picture, 100), "lock", "audio 1")
+
+    def test_move_subframe_audio_to_an_exact_fit(self):
+        timeline = self.timeline(29.97)
+        sound = timeline.put("audio", 10.5, 20.5)
+        timeline.put("audio", 110, 120, name="next")
+        self.refused(timeline, lambda: self.move(sound, 101), "next")
+        self.done(self.move(sound, 100))
+        self.assertEqual(timeline.layout["A1"], [(100, 110), (110, 120)])
+
+    def test_subframe_audio_is_verified_after_moving(self):
+        timeline = self.timeline(29.97)
+        sound = timeline.put("audio", 10.5, 20.5)
+        self.done(self.move(sound, 100))
+        self.assertEqual(timeline.layout["A1"], [(100, 110)])
+
     def move(self, item, to=None, **args):
         start = None if to is None else item.timeline.start + to
         return server.edit_move_clip(item.uid, start_frame=start, **args)
@@ -478,17 +596,113 @@ class Moving(EditCase):
         self.done(self.move(sound, 0, move_linked=False))
         self.assertEqual(timeline.layout, {"V1": [(300, 400)], "A1": [(0, 120)]})
 
-    def test_what_is_overwritten_is_named(self):
+    def test_overwrite_is_refused_and_conflicts_are_named(self):
         timeline = self.timeline(29.97)
         picture, _ = timeline.put_pair(0, 100)
         timeline.put("video", 200, 300, name="gone")
         timeline.put("video", 300, 400, name="cut")
         timeline.put("audio", 100, 900, name="music")
-        answer = self.done(self.move(picture, 210), "Overwritten, completely or in part: ")
-        for text in ("'gone' on video 1 (6.673-10.01 s)", "'cut' on video 1", "'music' on audio 1"):
-            self.assertIn(text, answer["warnings"][0])
-        self.assertEqual(timeline.layout["V1"], [(200, 210), (210, 310), (310, 400)])
-        self.assertEqual(timeline.layout["A1"], [(100, 210), (210, 310), (310, 900)])
+        self.refused(
+            timeline, lambda: self.move(picture, 210), "would overwrite",
+            "'gone' on video 1 (6.673-10.01 s)", "'cut' on video 1", "'music' on audio 1",
+        )
+
+    def test_touching_is_allowed_but_one_frame_of_linked_audio_is_not(self):
+        timeline = self.timeline(29.97)
+        picture, _ = timeline.put_pair(0, 100)
+        timeline.put("audio", 200, 300, name="music")
+        self.refused(timeline, lambda: self.move(picture, 101), "'music' on audio 1")
+        self.done(self.move(picture, 100))
+        self.done(self.move(picture, 101, move_linked=False))
+
+    def test_subframe_audio_is_not_free_space(self):
+        timeline = self.timeline(29.97)
+        picture, _ = timeline.put_pair(100, 200)
+        timeline.put("audio", 0, 50, name="music").end += 0.25
+        self.refused(timeline, lambda: self.move(picture, 50), "'music' on audio 1")
+        self.done(self.move(picture, 51))
+
+    def test_unreadable_destination_is_not_free_space(self):
+        timeline = self.timeline(29.97)
+        picture, _ = timeline.put_pair(0, 100)
+        timeline._add_track("video")
+        timeline.GetUniqueId = lambda: None
+        self.refused(timeline, lambda: self.move(picture, track_index=2), "Could not read")
+        self.assertFalse(server.timeline_get_overview()["ok"])
+
+    def test_moving_to_empty_v2_and_back_then_deleting_the_last_clip(self):
+        timeline = self.timeline(29.97)
+        picture = timeline.put("video", 0, 100)
+        timeline._add_track("video")
+        for destination, source in ((2, 1), (1, 2)):
+            self.assertIsNone(timeline.GetItemListInTrack("video", destination))
+            self.done(self.move(picture, track_index=destination))
+            self.assertIsNone(timeline.GetItemListInTrack("video", source))
+            self.assertEqual(timeline.layout[f"V{destination}"], [(0, 100)])
+        self.done(server.edit_delete_clips([picture.uid]))
+        self.assertIsNone(timeline.GetItemListInTrack("video", 1))
+        self.assertEqual(self.calls(timeline), ["SetPosition", "SetPosition", "DeleteClips"])
+
+    def test_retry_finds_a_clip_on_the_destination_and_blocks_overwrite(self):
+        timeline = self.timeline(29.97)
+        picture = timeline.put("video", 0, 100)
+        timeline._add_track("video")
+        timeline.put("video", 10, 20, track=2, name="occupied")
+        read = timeline.GetItemListInTrack
+        replies = iter([None, read("video", 2)])
+        timeline.GetItemListInTrack = lambda kind, i: next(replies) if i == 2 else read(kind, i)
+        self.refused(timeline, lambda: self.move(picture, track_index=2), "occupied")
+
+    def test_empty_track_needs_stable_count_and_id(self):
+        for failure in ("count", "missing", "id"):
+            with self.subTest(failure=failure):
+                timeline = self.timeline(29.97)
+                picture = timeline.put("video", 0, 100)
+                timeline._add_track("video")
+                read = timeline.GetItemListInTrack
+                attempts = 0
+
+                def losing_track(kind, index):
+                    nonlocal attempts
+                    if index == 2:
+                        attempts += 1
+                        if attempts == 2:
+                            if failure == "id":
+                                timeline.GetUniqueId = lambda: "other"
+                            else:
+                                timeline.GetTrackCount = lambda kind: None if failure == "missing" else 1
+                    return read(kind, index)
+
+                timeline.GetItemListInTrack = losing_track
+                self.refused(timeline, lambda: self.move(picture, track_index=2), "Could not read")
+                self.assertEqual(attempts, 2)
+
+    def test_lost_reply_after_move_marks_only_that_call_uncertain(self):
+        timeline = self.timeline(29.97)
+        picture = timeline.put("video", 0, 100)
+        move = picture.SetPosition
+
+        def disconnect(*args):
+            move(*args)
+            raise ConnectionError("lost reply")
+
+        picture.SetPosition = disconnect
+        answer = self.move(picture, 100)
+        self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+        self.assertEqual(timeline.layout["V1"], [(100, 200)])
+        self.assertEqual(self.calls(timeline), ["SetPosition"])
+        self.assertNotIn("uncertain", server.edit_move_clip("missing", start_frame=timeline.start))
+
+    def test_exception_after_successful_change_is_also_uncertain(self):
+        timeline = self.timeline(29.97)
+
+        def disconnected(kind):
+            raise ValueError("lost count")
+
+        timeline.GetTrackCount = disconnected
+        answer = server.timeline_manage_track("add", "video")
+        self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+        self.assertEqual(self.calls(timeline), ["AddTrack"])
 
     def test_a_short_way_does_not_name_the_clip_itself(self):
         timeline = self.timeline(29.97)
@@ -607,9 +821,10 @@ class Trimming(EditCase):
         sound.end += 48
         timeline.put("video", 400, 600, name="next picture")
         timeline.put("audio", 448, 600, name="next sound")
-        answer = self.done(self.trim(picture, end=-20), "Overwritten, completely or in part: ")
-        self.assertIn("'next picture' on video 1 (6.673-10.01 s), 'next sound' on audio 1", answer["warnings"][0])
-        self.assertEqual(timeline.layout, {"V1": [(200, 420), (420, 600)], "A1": [(200, 468), (468, 600)]})
+        self.refused(
+            timeline, lambda: self.trim(picture, end=-20),
+            "'next picture' on video 1 (6.673-10.01 s), 'next sound' on audio 1",
+        )
 
     def test_linked_clips_on_the_same_track(self):
         """If both get longer, one of them grows over the other."""
@@ -617,12 +832,12 @@ class Trimming(EditCase):
         clip = timeline.project.pool.root.clips[0]
         first, second = (timeline.put("video", at, at + 100, clip=clip, source=1000 + at) for at in (300, 400))
         first.mates, second.mates = [second], [first]
-        for item, amounts in ((first, (None, -1)), (second, (None, -1)), (first, (-1, None)), (second, (-200, 50))):
+        for item, amounts in ((first, (None, -1)), (second, (None, -1)), (first, (-1, None)), (second, (-200, 50)), (first, (10, -10))):
             self.refused(timeline, lambda: self.trim(item, *amounts), "on video 1 would overlap", "update_linked=False")
         self.done(self.trim(second, 10, 10))
         self.done(self.trim(first, -10, -10))
         self.assertEqual(timeline.layout["V1"], [(300, 400), (400, 500)])
-        self.done(self.trim(first, end=-30, update_linked=False), "in part: 'A.mxf' on video 1 (13.347-16.683 s)")
+        self.refused(timeline, lambda: self.trim(first, end=-30, update_linked=False), "would overwrite 'A.mxf' on video 1")
 
     def test_material_of_another_rate(self):
         """23.976p on 59.94p: every second position leaves half a frame of material over."""
@@ -736,17 +951,17 @@ class Trimming(EditCase):
         self.done(self.trim(picture, -40, 30))
         self.assertEqual(timeline.layout, {"V1": [(90, 130)], "A1": [(90, 130)]})
 
-    def test_what_is_overwritten_is_named(self):
+    def test_overwrite_is_refused_and_conflicts_are_named(self):
         timeline = self.timeline(29.97)
         timeline.put_pair(0, 100)
         picture, _ = timeline.put_pair(100, 200)
         timeline.put("audio", 210, 260, name="effect")
-        answer = self.done(self.trim(picture, -10, -20), "Overwritten, completely or in part: ")
-        self.assertIn(
+        self.refused(
+            timeline, lambda: self.trim(picture, -10, -20),
             "'A.mxf' on video 1 (0.0-3.337 s), 'A.mxf' on audio 1 (0.0-3.337 s), 'effect' on audio 1",
-            answer["warnings"][0],
         )
-        self.assertEqual(timeline.layout, {"V1": [(0, 90), (90, 220)], "A1": [(0, 90), (90, 220), (220, 260)]})
+        self.refused(timeline, lambda: self.trim(picture, 5, -11), "'effect' on audio 1")
+        self.done(self.trim(picture, end=-10))
 
     def test_what_is_overwritten_on_the_way(self):
         """Both ends go far to the left, and so the clip has to get longer first."""
@@ -754,9 +969,10 @@ class Trimming(EditCase):
         timeline.put("video", 0, 70, name="far")
         timeline.put("video", 70, 100, name="between")
         clip = timeline.put("video", 100, 120, clip=timeline.project.pool.root.clips[0], source=1000)
-        answer = self.done(self.trim(clip, -60, 60), "Overwritten, completely or in part: ")
-        self.assertIn("'far' on video 1 (0.0-2.336 s), 'between' on video 1", answer["warnings"][0])
-        self.assertEqual(timeline.layout["V1"], [(0, 40), (40, 60)])
+        self.refused(
+            timeline, lambda: self.trim(clip, -60, 60),
+            "'far' on video 1 (0.0-2.336 s), 'between' on video 1",
+        )
 
     def test_a_title_gets_no_longer_than_it_was(self):
         """Text+ comes as "video", and Resolve only gives back what has been trimmed off."""

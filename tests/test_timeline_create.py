@@ -109,6 +109,23 @@ class Creating(ResolveTest):
         cuts = [(0, 600), (600, 850), (850, 1450)]  # in fields
         self.assertEqual(project.current.layout, {"V1": cuts, "A1": cuts})
 
+    def test_unreadable_new_timeline_is_not_created_again_or_deleted(self):
+        for options, clip in (({}, "24p.mov"), (HD_59_94I, "PGM.mxf")):
+            with self.subTest(options=options):
+                project = self.with_clips()
+                place = project.pool._place
+
+                def lose_readback(timeline, infos):
+                    items = place(timeline, infos)
+                    timeline.GetItemListInTrack = lambda kind, index: None
+                    timeline.GetUniqueId = lambda: None
+                    return items
+
+                project.pool._place = lose_readback
+                answer = self.create(project, clips=[clip], **options)
+                self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+                self.assertEqual(project.names, ["Edit", "New"])
+
     def test_clips_that_do_not_go_with_the_frame_rate_are_refused_beforehand(self):
         for request, words in (
             ({**HD_59_94I, "clips": ["PGM.mxf", "24p.mov"]}, "'24p.mov' runs at 24 fps"),
@@ -300,12 +317,54 @@ class Creating(ResolveTest):
     # -- the result differs from the request ------------------------------------------------------
     def assert_removed(self, project, before, answer, *words):
         self.assertIs(answer["ok"], False)
+        self.assertNotIn("uncertain", answer)
         for word in words:
             self.assertIn(word, answer["error"])
         self.assertIn("removed again", answer["error"])
         self.assertEqual(project.names, ["Edit"])
         self.assertEqual(project.current.name, "Edit")
         self.assert_untouched(project, before)
+
+    def test_unverifiable_rollback_stays_uncertain(self):
+        project = self.open(FakeProject())
+        project.add("Edit")
+        project.spoil = lambda timeline: timeline.freeze(timelineFrameRate=50.0)
+        remove = project.pool.DeleteTimelines
+
+        def lose_count(timelines):
+            result = remove(timelines)
+            project.GetTimelineCount = lambda: None
+            return result
+
+        project.pool.DeleteTimelines = lose_count
+        answer = self.create(project, **HD_59_94I)
+        self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+        self.assertEqual(project.names, ["Edit"])
+
+    def test_import_without_a_reply_can_still_be_in_flight(self):
+        project = self.open(FakeProject())
+        project.add("Edit")
+
+        def disconnect(*args):
+            raise ConnectionError("lost reply")
+
+        project.pool.ImportTimelineFromFile = disconnect
+        answer = self.create(project, **HD_59_94I)
+        self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+        self.assertEqual(project.names, ["Edit"])
+
+    def test_lost_reply_when_creating_a_timeline(self):
+        project = self.open(FakeProject())
+        create = project.pool.CreateEmptyTimeline
+
+        def disconnect(*args):
+            create(*args)
+            raise ConnectionError("lost reply")
+
+        project.pool.CreateEmptyTimeline = disconnect
+        answer = self.create(project)
+        self.assertEqual((answer["ok"], answer["uncertain"]), (False, True))
+        self.assertEqual(project.names, ["New"])
 
     def test_another_format_is_not_a_success(self):
         for change, words in (
@@ -353,6 +412,7 @@ class Creating(ResolveTest):
         self.assertIs(answer["ok"], False)
         self.assertIn("Timeline 'New' was left in the project", answer["error"])
         self.assertNotIn("removed again", answer["error"])
+        self.assertIs(answer["uncertain"], True)
         self.assertEqual(project.current.name, "Edit")
 
     def test_a_refused_import_leaves_nothing_behind(self):
@@ -364,6 +424,7 @@ class Creating(ResolveTest):
         project.refuses_to_import = True
         answer = self.create(project, **HD_59_94I)
         self.assertIs(answer["ok"], False)
+        self.assertNotIn("uncertain", answer)
         self.assertEqual(project.names, ["Shown", "Other"])
         self.assertEqual(project.current.name, "Shown")
         self.assert_untouched(project, before)
@@ -393,6 +454,7 @@ class Creating(ResolveTest):
                 left = {key: value for key, value in project.settings.items() if value != before[key]}
                 self.assertEqual(list(left), ["timelinePlaybackFrameRate"])
                 self.assertIn("timelinePlaybackFrameRate", answer["error"])
+                self.assertIs(answer["uncertain"], True)
 
     def test_start_timecode_with_clips(self):
         """Used to be ignored without a word."""
@@ -465,7 +527,8 @@ class Document(unittest.TestCase):
 
 class ThroughMcp(ResolveTest):
     def test_scan_type_is_offered_and_checked(self):
-        tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == "timeline_create")
+        self.open(FakeProject())
+        tool = next(t for t in asyncio.run(server.create_server().list_tools()) if t.name == "timeline_create")
         schema = tool.model_dump(by_alias=True)["inputSchema"]
         self.assertEqual(
             list(schema["properties"]),
@@ -479,7 +542,7 @@ class ThroughMcp(ResolveTest):
 
     def test_a_call_as_a_client_makes_it(self):
         self.open(FakeProject())
-        result = asyncio.run(server.mcp.call_tool("timeline_create", {"name": "New", **HD_59_94I}))
+        result = asyncio.run(server.create_server().call_tool("timeline_create", {"name": "New", **HD_59_94I}))
         answer = json.loads(result.content[0].text)
         self.assertTrue(answer["ok"], answer)
         self.assertEqual((answer["fps"], answer["scan_type"], answer["drop_frame"]), (59.94, "interlaced", True))

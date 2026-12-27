@@ -27,8 +27,10 @@ from uncheval_davinci_mcp_server.resolve_client import (
     seconds_to_frames,
     serialize_media_pool_item,
     serialize_timeline_item,
+    track_count,
+    track_items,
 )
-from uncheval_davinci_mcp_server.timeline_editor import Material, Outcome, TimelineEditor
+from uncheval_davinci_mcp_server.timeline_editor import Material, Outcome, ReadbackError, TimelineEditor
 
 # Never write logs to stdout because MCP stdio transport uses stdout exclusively for JSON-RPC.
 logging.basicConfig(
@@ -47,33 +49,52 @@ SERVER_INSTRUCTIONS = (
     "(3) Use 'mediapool_list_bins' / 'mediapool_list_clips' to find clip_id or clip names. "
     "(4) Use 'timeline_get_overview' before editing timeline items to get valid item_id values, FPS, and positions. "
     "Prefer 'position_sec' (seconds from timeline start, 0-based) for timeline positioning unless exact frame numbers are needed. "
+    "If 'uncertain' is true, stop editing and ask the user to check Resolve before retrying. "
     "If ok is False, 'error' says why. If there are 'warnings', tell the user: they name other clips that were changed, or something that is missing."
 )
 
-mcp = MCPServer(
-    "UnCheval-DaVinci-MCP-Server",
-    title="UnCheval-DaVinci-MCP-Server",
-    version=__version__,
-    instructions=SERVER_INSTRUCTIONS,
-    log_level="WARNING",
-)
 client = ResolveClient()
 _one_at_a_time = threading.Lock()
+Tool = Callable[..., dict[str, Any]]
+_tools: list[tuple[Tool, bool]] = []
 
 
-def tool(function: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-    """Register a tool that runs alone, and only when Resolve has finished the change before it.
-
-    Clients may call several tools at once, and those would otherwise run side by side.
-    """
+def tool(function: Tool, *, readable: bool = False) -> Tool:
+    """Serialize tools and require write access unless explicitly available in read-only mode."""
 
     @functools.wraps(function)
     def alone(*args: Any, **kwargs: Any) -> dict[str, Any]:
         with _one_at_a_time:
+            client.change_pending = False  # Scope this flag to one serialized tool call.
+            if not readable:
+                try:
+                    client.require_write()
+                except PermissionError as exc:
+                    return _error_response(exc)
             client.settle()
             return function(*args, **kwargs)
 
-    return mcp.tool()(alone)
+    _tools.append((alone, readable))
+    return alone
+
+
+read_tool = functools.partial(tool, readable=True)
+
+
+def create_server() -> MCPServer:
+    server = MCPServer(
+        "UnCheval-DaVinci-MCP-Server",
+        title="UnCheval-DaVinci-MCP-Server",
+        version=__version__,
+        instructions=SERVER_INSTRUCTIONS if client.allow_write else (
+            "Read-only Resolve session. Use edit_markers only with action='list' and edit_playhead without arguments."
+        ),
+        log_level="WARNING",
+    )
+    for function, readable in _tools:
+        if readable or client.allow_write:
+            server.tool()(function)
+    return server
 
 
 def _error_response(exc: Exception, hint: str | None = None) -> dict[str, Any]:
@@ -82,6 +103,8 @@ def _error_response(exc: Exception, hint: str | None = None) -> dict[str, Any]:
         "error": str(exc),
         "error_type": type(exc).__name__,
     }
+    if client.change_pending or isinstance(exc, ReadbackError):
+        payload["uncertain"] = True
     if hint:
         payload["hint"] = hint
     return payload
@@ -101,7 +124,7 @@ def _with_outcome(result: dict[str, Any], outcome: Outcome) -> dict[str, Any]:
 # ======================================================================
 
 
-@tool
+@read_tool
 def resolve_get_status() -> dict[str, Any]:
     """Get DaVinci Resolve status: version, current page, project, timelines, FPS, and playhead."""
     try:
@@ -189,7 +212,7 @@ def resolve_save_project() -> dict[str, Any]:
 # ======================================================================
 
 
-@tool
+@read_tool
 def mediapool_list_bins() -> dict[str, Any]:
     """List all bins (folders) in the Media Pool with paths and clip counts."""
     try:
@@ -199,7 +222,7 @@ def mediapool_list_bins() -> dict[str, Any]:
         return _error_response(exc)
 
 
-@tool
+@read_tool
 def mediapool_list_clips(
     bin_path: str | None = None,
     recursive: bool = False,
@@ -550,6 +573,8 @@ def timeline_create(
                     outcome = TimelineEditor(client, tl).place(materials)
                     if outcome.problem:
                         raise RuntimeError(outcome.problem)
+                except ReadbackError:
+                    raise  # Do not issue further changes when the result is unknown.
                 except Exception as exc:
                     raise RuntimeError(f"{exc} {client.undo_timeline(tl, before)}") from exc
                 warnings += outcome.warnings
@@ -615,7 +640,7 @@ def timeline_switch(name: str) -> dict[str, Any]:
         return _error_response(exc)
 
 
-@tool
+@read_tool
 def timeline_get_overview(
     include_audio: bool = True,
     include_subtitles: bool = False,
@@ -637,9 +662,9 @@ def timeline_get_overview(
         tracks: list[dict[str, Any]] = []
         total_items = 0
         for ttype in track_types:
-            tcount = tl.GetTrackCount(ttype) or 0
+            tcount = track_count(tl, ttype)
             for tidx in range(1, tcount + 1):
-                raw_items = tl.GetItemListInTrack(ttype, tidx) or []
+                raw_items = track_items(tl, ttype, tidx, tcount)
                 serialized = [
                     serialize_timeline_item(it, ttype, tidx, start_frame, fps)
                     for it in raw_items
@@ -650,7 +675,7 @@ def timeline_get_overview(
                     "track_index": tidx,
                     "name": tl.GetTrackName(ttype, tidx) or "",
                     "enabled": bool(tl.GetIsTrackEnabled(ttype, tidx)),
-                    "locked": bool(tl.GetIsTrackLocked(ttype, tidx)),
+                    "locked": tl.GetIsTrackLocked(ttype, tidx),
                     "item_count": len(serialized),
                     "items": serialized,
                 }
@@ -838,8 +863,8 @@ def edit_move_clip(
 ) -> dict[str, Any]:
     """Move a timeline clip to a new timeline position and/or track.
 
-    Whatever is at the new place is overwritten, and named in 'warnings'. Linked clips move by the same time and by as many
-    tracks. Refused, with nothing moved: locked tracks, and linked clips that would begin before the timeline does.
+    Linked clips move by the same time and number of tracks. Refused if any destination overlaps another
+    clip, a track is locked or a linked clip would begin before the timeline.
 
     Args:
         item_id: Timeline item unique ID (from 'timeline_get_overview').
@@ -891,7 +916,7 @@ def edit_trim_clip(
 ) -> dict[str, Any]:
     """Trim a timeline clip's left (start) and/or right (end) edge.
 
-    Positive values shorten (trim inward); negative values extend outward, over whatever is there, which 'warnings' name.
+    Positive values shorten (trim inward); negative values extend outward only into free space.
     Linked clips are trimmed by the same amount, so sound that begins before its picture still does so afterwards.
     Refused, with nothing trimmed: more than there is material for, clips on locked tracks, generators and subtitles.
 
@@ -998,7 +1023,7 @@ def edit_clip_properties(
     enabled: bool | None = None,
     clip_color: str | None = None,
 ) -> dict[str, Any]:
-    """Modify properties of a timeline clip (transform, opacity, audio volume, speed, fades, enable, color).
+    """Modify properties of a timeline clip (transform, opacity, audio volume, fades, enable, color).
 
     Args:
         item_id: Timeline item unique ID.
@@ -1010,14 +1035,16 @@ def edit_clip_properties(
         opacity: Opacity percentage (0.0 to 100.0).
         audio_volume_db: Audio clip volume in dB (-100.0 to 30.0).
         audio_pan: Audio stereo pan (-100.0 to 100.0).
-        speed_percent: Playback speed in % (e.g. 200.0 = 2x, 50.0 = 0.5x, 0.0 = freeze).
-        ripple_on_speed: Ripple timeline when changing clip speed.
+        speed_percent: Disabled. Omit this argument or the entire request is refused.
+        ripple_on_speed: Disabled. Leave false.
         fade_in_frames: Video/audio fade-in duration in frames.
         fade_out_frames: Video/audio fade-out duration in frames.
         enabled: Enable (True) or disable/mute (False) the clip. Not possible on a locked track.
         clip_color: Clip color name (e.g. 'Orange', 'Blue', 'Green', 'Teal').
     """
     try:
+        if speed_percent is not None or ripple_on_speed:
+            raise ValueError("Speed changes are temporarily disabled. No properties were changed.")
         tl = client.get_timeline(required=True)
         fps = client.get_timeline_fps(tl)
         tl_start_frame = int(round(tl.GetStartFrame()))
@@ -1046,17 +1073,6 @@ def edit_clip_properties(
 
         if props:
             applied["set_properties"] = bool(client.change(item.SetProperties, props))
-
-        if speed_percent is not None:
-            applied["set_speed"] = bool(
-                client.change(
-                    item.SetSpeed,
-                    {
-                        "Percentage": float(speed_percent),
-                        "RippleTimeline": bool(ripple_on_speed),
-                    },
-                )
-            )
 
         if fade_in_frames is not None or fade_out_frames is not None:
             current_fades = safe_call(item, "GetFades", {}) or {}
@@ -1138,7 +1154,7 @@ def edit_add_transition(
         return _error_response(exc)
 
 
-@tool
+@read_tool
 def edit_markers(
     action: Literal["add", "delete", "list"],
     target: Literal["timeline", "clip", "mediapool"] = "timeline",
@@ -1164,6 +1180,8 @@ def edit_markers(
         duration_frames: Marker duration in frames (default 1).
     """
     try:
+        if action != "list":
+            client.require_write()
         tl = client.get_timeline(required=(target != "mediapool"))
         fps = client.get_timeline_fps(tl) if tl is not None else 24.0
 
@@ -1227,7 +1245,7 @@ def edit_markers(
         return _error_response(exc)
 
 
-@tool
+@read_tool
 def edit_playhead(
     timecode: str | None = None,
     offset_sec: float | None = None,
@@ -1239,6 +1257,8 @@ def edit_playhead(
         offset_sec: Target position in seconds from timeline start (used if timecode is omitted). Allows for drop-frame timecode and lands on whole frames.
     """
     try:
+        if timecode is not None or offset_sec is not None:
+            client.require_write()
         tl = client.get_timeline(required=True)
         fps = client.get_timeline_fps(tl)
         start_tc = safe_call(tl, "GetStartTimecode", "01:00:00:00")
@@ -1287,7 +1307,7 @@ def edit_ripple_delete_silence(
     try:
         tl = client.get_timeline(required=True)
         fps = client.get_timeline_fps(tl)
-        item, track_type, _ = client.find_timeline_item(tl, item_id)
+        item, track_type, track_index = client.find_timeline_item(tl, item_id)
         if track_type != "audio":
             return _error_response(
                 ValueError(f"Item '{item_id}' is on a '{track_type}' track; specify an audio item_id."),
@@ -1301,10 +1321,13 @@ def edit_ripple_delete_silence(
             "minimumToStrip": int(min_silence_frames) if min_silence_frames is not None else int(round(fps)),
             "crossFadeAudio": bool(cross_fade_audio),
         }
-        ok = bool(client.change(item.RippleDeleteSilence, options))
-        return {"ok": ok, "item_id": item_id, "options": options}
+        outcome = TimelineEditor(client, tl).delete_silence(item, (track_type, track_index), options)
+        return _with_outcome({"ok": True, "item_id": item_id, "options": options}, outcome)
     except Exception as exc:
         return _error_response(exc)
+
+
+mcp = create_server()
 
 
 def main() -> None:

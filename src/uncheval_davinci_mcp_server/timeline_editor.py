@@ -54,6 +54,8 @@ from uncheval_davinci_mcp_server.resolve_client import (
     rate_family,
     safe_call,
     timecode_to_frames,
+    track_count,
+    track_items,
 )
 
 if TYPE_CHECKING:
@@ -62,23 +64,41 @@ if TYPE_CHECKING:
 Track = tuple[str, int]  # such as ("video", 1)
 
 
+class ReadbackError(RuntimeError):
+    """Resolve received the change but its result could not be verified."""
+
+
 @dataclass(frozen=True)
 class Piece:
     """Anything that lies on a track, as it was when it was read. It may be gone by now."""
 
     id: str
     track: Track
-    start: int
-    end: int
+    exact_start: float
+    exact_end: float
     name: str
     is_transition: bool
     item: Any
 
     @classmethod
     def read(cls, item: Any, track: Track) -> Piece:
-        start, end = int(round(item.GetStart())), int(round(item.GetEnd()))
+        if track[0] == "audio":
+            start, end = float(item.GetStart(True)), float(item.GetEnd(True))
+            if not math.isfinite(start) or not math.isfinite(end):
+                raise ValueError("Could not read the audio clip's position.")
+        else:
+            start, end = int(round(item.GetStart())), int(round(item.GetEnd()))
         is_transition = safe_call(item, "GetType", "") == "transition"
         return cls(item.GetUniqueId(), track, start, end, safe_call(item, "GetName", ""), is_transition, item)
+
+    @property
+    def start(self) -> int:
+        # Only round outwards for occupied frames, after moving by the exact distance.
+        return math.floor(round(self.exact_start, 3))
+
+    @property
+    def end(self) -> int:
+        return math.ceil(round(self.exact_end, 3))
 
     @property
     def length(self) -> int:
@@ -217,18 +237,25 @@ class TimelineEditor:
     # Reading the tracks
     # ------------------------------------------------------------------
     def _track_counts(self) -> dict[str, int]:
-        return {kind: int(self.timeline.GetTrackCount(kind) or 0) for kind in VALID_TRACK_TYPES}
+        return {kind: track_count(self.timeline, kind) for kind in VALID_TRACK_TYPES}
 
     def _all_tracks(self) -> list[Track]:
         return [(kind, n) for kind, count in self._track_counts().items() for n in range(1, count + 1)]
 
     def read(self, tracks: Iterable[Track] | None = None) -> dict[str, Piece]:
         """What lies on these tracks, or on all of them. Tracks that do not exist are empty."""
-        there = self._all_tracks()
+        counts = self._track_counts()
         found: dict[str, Piece] = {}
-        for track in there if tracks is None else [t for t in dict.fromkeys(tracks) if t in there]:
-            for item in self.timeline.GetItemListInTrack(*track) or []:
+        if tracks is None:
+            tracks = [(kind, n) for kind, count in counts.items() for n in range(1, count + 1)]
+        for track in dict.fromkeys(tracks):
+            kind, index = track
+            if not 1 <= index <= counts[kind]:
+                continue  # Resolve can add tracks during a move or placement.
+            for item in track_items(self.timeline, kind, index, counts[kind]):
                 piece = Piece.read(item, track)
+                if not piece.id or piece.id in found:
+                    raise ValueError(f"Missing or duplicate clip ID on {self._names([track])}.")
                 found[piece.id] = piece
         return found
 
@@ -238,18 +265,26 @@ class TimelineEditor:
         """The tracks after a change. If it is not as asked, Resolve gets a little more time to finish."""
         tracks = None if tracks is None else list(tracks)
         self.client.settle()
-        now = self.read(tracks)
-        for _ in range(2):
-            if as_asked(now):
-                break
+        retries = 2
+        while True:
+            try:
+                now = self.read(tracks)
+            except Exception as exc:
+                if not retries:
+                    raise ReadbackError(
+                        "The edit may already have been applied. Check the timeline in Resolve before retrying. "
+                        f"Could not verify the result: {exc}"
+                    ) from exc
+            else:
+                if not retries or as_asked(now):
+                    return now
+            retries -= 1
             self.client.wait()
-            now = self.read(tracks)
-        return now
 
     def _group(self, item: Any, track: Track, with_linked: bool = True) -> list[Piece]:
         """The clip and, if wanted, everything that is linked to it."""
         group = [Piece.read(item, track)]
-        for other in safe_call(item, "GetLinkedItems", []) if with_linked else []:
+        for other in (item.GetLinkedItems() or []) if with_linked else []:
             kind, index = other.GetTrackTypeAndIndex()[:2]
             group.append(Piece.read(other, (str(kind), int(index))))
         return list({piece.id: piece for piece in group}.values())
@@ -296,7 +331,19 @@ class TimelineEditor:
     # ------------------------------------------------------------------
     def _locked(self, tracks: Iterable[Track]) -> list[Track]:
         there = self._all_tracks()
-        return [t for t in dict.fromkeys(tracks) if t in there and self.timeline.GetIsTrackLocked(*t)]
+        locked = []
+        for track in dict.fromkeys(tracks):
+            if track not in there:  # Resolve may add tracks during placement or a move.
+                continue
+            try:
+                state = self.timeline.GetIsTrackLocked(*track)
+            except Exception:
+                state = None
+            if not isinstance(state, bool):
+                raise ValueError(f"Could not read the lock state of {self._names([track])}. Nothing was changed.")
+            if state:
+                locked.append(track)
+        return locked
 
     def refuse_locked(self, tracks: Iterable[Track]) -> None:
         if locked := self._locked(tracks):
@@ -485,8 +532,10 @@ class TimelineEditor:
 
     def missing(self, materials: list[Material]) -> list[str]:
         """The names of the clips that are not on the timeline as often as they were asked for."""
+        if not materials:
+            return []
         there: Counter[tuple[str, Any]] = Counter()
-        for piece in self.read().values():
+        for piece in self._read_back(None, lambda pieces: True).values():
             there[piece.track[0], safe_call(safe_call(piece.item, "GetMediaPoolItem"), "GetUniqueId")] += 1
         names = []
         for m in materials:
@@ -505,10 +554,11 @@ class TimelineEditor:
     ) -> Outcome:
         """Move a clip, and what is linked to it by the same way."""
         group = self._group(item, track, with_linked)
-        shift = 0 if to is None else to - group[0].start
+        shift = 0 if to is None else to - group[0].exact_start
         side = 0 if track_index is None else track_index - track[1]
         goals = [
-            replace(p, track=(p.track[0], p.track[1] + side), start=p.start + shift, end=p.end + shift) for p in group
+            replace(p, track=(p.track[0], p.track[1] + side),
+                    exact_start=p.exact_start + shift, exact_end=p.exact_end + shift) for p in group
         ]
         alone = "" if len(group) == 1 else " Pass move_linked=False to move only the clip itself."
         for piece, goal in zip(group, goals):
@@ -524,19 +574,29 @@ class TimelineEditor:
         tracks = [p.track for p in (*group, *goals)]
         self.refuse_locked(tracks)
         before = self.read(tracks)
-        others = self._under(before.values(), [(g.track, g.start, g.end) for g in goals])
+        self._refuse_overwrite(before, goals, [(g.track, g.start, g.end) for g in goals])
 
         position = {k: v for k, v in {"startFrame": to, "trackIndex": track_index}.items() if v is not None}
         done = bool(self.client.change(item.SetPosition, position, with_linked))
         now = self._read_back(tracks, lambda pieces: not self._astray(pieces, goals))
-        return Outcome(self._difference(now, goals, done), self._side_effects(before, now, others, goals))
+        return Outcome(self._difference(now, goals, done), self._side_effects(before, now, goals))
+
+    def _refuse_overwrite(
+        self, before: dict[str, Piece], goals: list[Piece], covered: list[tuple[Track, int, int]]
+    ) -> None:
+        own = {goal.id for goal in goals}
+        if not own <= before.keys():
+            raise ValueError("Could not locate all affected clips. Nothing was changed.")
+        if taken := self._under((p for p in before.values() if p.id not in own), covered):
+            raise ValueError(f"This would overwrite {self.describe(taken)}. Nothing was changed.")
 
     def _side_effects(
-        self, before: dict[str, Piece], now: dict[str, Piece], others: list[Piece], goals: list[Piece]
+        self, before: dict[str, Piece], now: dict[str, Piece], goals: list[Piece]
     ) -> list[str]:
-        """What a move or a trim has done to the clips in its way, and to the transitions."""
+        """Report unexpected losses even outside the predicted destination."""
         warnings, own = [], {goal.id for goal in goals}
-        if lost := self._shortened([p for p in others if p.id not in own], now):
+        others = (p for p in before.values() if not p.is_transition and p.id not in own)
+        if lost := self._shortened(others, now):
             warnings.append(f"Overwritten, completely or in part: {self.describe(lost)}.")
         gone = [p for p in before.values() if p.is_transition and p.id not in now]
         if len(gone) > sum(p.is_transition and p.id not in before for p in now.values()):
@@ -578,19 +638,20 @@ class TimelineEditor:
         group = self._group(item, track, with_linked)
         self.refuse_locked(p.track for p in group)
         rests = {side: [self._rest(p, side) for p in group] for side in amounts}
-        goals = [replace(p, start=p.start + amounts["left"], end=p.end - amounts["right"]) for p in group]
+        goals = [replace(p, exact_start=p.exact_start + amounts["left"], exact_end=p.exact_end - amounts["right"]) for p in group]
         alone = "" if len(group) == 1 else " Pass update_linked=False to trim only the clip itself."
+        covered = [(p.track, min(p.start, g.start), max(p.end, g.end)) for p, g in zip(group, goals)]
         for n, (piece, goal) in enumerate(zip(group, goals)):
             self._refuse_trim(piece, goal, {side: (amounts[side], rests[side][n]) for side in amounts}, alone)
-            if self._under(goals[:n], [(goal.track, goal.start, goal.end)]):
+            # Outward trims run first, so two linked clips must also fit before either is shortened.
+            if any(t == goal.track and a < covered[n][2] and b > covered[n][1] for t, a, b in covered[:n]):
                 raise ValueError(
                     f"Linked clips on {self._names([goal.track])} would overlap if all of them got longer. "
                     f"Nothing was trimmed.{alone}"
                 )
 
         before = self.read(p.track for p in group)
-        covered = [(p.track, min(p.start, g.start), max(p.end, g.end)) for p, g in zip(group, goals)]  # on the way
-        others = self._under(before.values(), covered)
+        self._refuse_overwrite(before, goals, covered)
         offset = lambda side: float(safe_call(item, f"Get{side.title()}Offset", 0.0))  # noqa: E731
         offsets = {side: offset(side) for side in amounts}
 
@@ -607,7 +668,7 @@ class TimelineEditor:
                 details[f"{side}_trim_ok"] = all(at_goal)
                 details[f"{side}_offset_before"] = offsets[side]
                 details[f"{side}_offset_after"] = offset(side)
-        warnings = self._side_effects(before, now, others, goals)
+        warnings = self._side_effects(before, now, goals)
         return Outcome(self._difference(now, goals, done), warnings, details=details)
 
     def _rest(self, piece: Piece, side: str) -> float:
@@ -640,7 +701,7 @@ class TimelineEditor:
             raise ValueError(
                 f"{self.describe([piece])} would begin before the start of the timeline. Nothing was trimmed.{alone}"
             )
-        if goal.end <= goal.start:
+        if goal.exact_end <= goal.exact_start:
             raise ValueError(f"Nothing would be left of {self.describe([piece])}. Nothing was trimmed.{alone}")
 
     def _trim_edge(self, group: list[Piece], side: str, by: int, rests: list[float], with_linked: bool) -> bool:
@@ -656,6 +717,35 @@ class TimelineEditor:
     # ------------------------------------------------------------------
     # Deleting
     # ------------------------------------------------------------------
+    def delete_silence(self, item: Any, track: Track, options: dict[str, Any]) -> Outcome:
+        """The cuts are chosen by Resolve. Compare the target and surrounding tracks after the call."""
+        group = self._group(item, track)
+        self.refuse_locked(p.track for p in group)
+        before = self.read()
+        target = group[0]
+        if target.id not in before:
+            raise ValueError("Could not locate the audio clip. Nothing was changed.")
+        others = [p for p in before.values() if p.id != target.id]
+        locked = self._locked(p.track for p in others if p.end > target.start)
+        done = self.client.change(item.RippleDeleteSilence, options)
+        now = self._read_back(None, lambda pieces: bool(self._astray(pieces, [target])))
+        outcome = Outcome()
+        if not done:
+            outcome.problem = "Resolve reported failure. Check the timeline before retrying."
+        target_changed = bool(self._astray(now, [target]))
+        if not target_changed:
+            outcome.warnings.append("No change to the target clip was detected. There may be no silence to remove.")
+        if changed := self._astray(now, others):
+            outcome.warnings.append(f"Also moved, cut or removed: {self.describe(changed)}.")
+        if added := [p for uid, p in now.items() if uid not in before]:
+            outcome.warnings.append(f"New on the timeline: {self.describe(added)}.")
+        if target_changed or added or changed:
+            if locked:
+                outcome.warnings.append(f"Check sync with locked tracks: {self._names(locked)}.")
+            if left := [p for p in group[1:] if not self._astray(now, [p])]:
+                outcome.warnings.append(f"Linked clips did not move or change length. Check sync: {self.describe(left)}.")
+        return outcome
+
     def delete(self, found: list[tuple[Any, Track]], ripple: bool = False, close_gaps: bool = False) -> Outcome:
         """Delete clips, and tell what else is gone, what stayed behind and what did not move along."""
         named = {p.id: p for item, track in found for p in [Piece.read(item, track)]}
@@ -663,6 +753,7 @@ class TimelineEditor:
         groups = [self._group(item, track) for item, track in found]
         linked = {p.id: p for group in groups for p in group if p.id not in named}
         tracks = None if ripple or close_gaps else [p.track for p in (*named.values(), *linked.values())]
+        locked = self._locked(self._all_tracks()) if tracks is None else []
         before = now = self.read(tracks)
         cuts = [(p.start, p.end) for p in named.values()] if ripple else []
         stretches = [(track, *cut) for track in self._all_tracks() for cut in cuts]
@@ -685,7 +776,7 @@ class TimelineEditor:
             if not closed and not outcome.problem:
                 outcome.problem = "Resolve did not close the gaps and gave no reason. There may be none."
             now = self._read_back(None, lambda pieces: True)
-            strays = self._strays(markers, apart, now)
+            strays = self._strays(markers, apart, now, locked)
 
         if not ripple and not outcome.problem and (left := [p for uid, p in linked.items() if uid in now]):
             outcome.warnings.append(f"Still there, although linked to a deleted clip: {self.describe(left)}.")
@@ -696,7 +787,7 @@ class TimelineEditor:
             outcome.warnings.append(f"The ripple delete also cut this time out of: {self.describe(lost)}.")
         if moved := [before[uid].start for uid in now.keys() & before.keys() if now[uid].start != before[uid].start]:
             behind = {p.track for p in before.values() if p.end > min(moved)}
-            if stuck := [track for track in self._locked(self._all_tracks()) if track in behind]:
+            if stuck := [track for track in locked if track in behind]:
                 outcome.warnings.append(
                     f"Out of sync with the other tracks from {self._seconds(min(moved))} s on, "
                     f"because locked tracks did not move: {self._names(stuck)}."
@@ -712,9 +803,8 @@ class TimelineEditor:
             found[self.start + int(frame)] = f"{about.get('color')} '{name}'" if name else str(about.get("color"))
         return found
 
-    def _strays(self, markers: dict[int, str], before: dict[str, Piece], now: dict[str, Piece]) -> list[str]:
+    def _strays(self, markers: dict[int, str], before: dict[str, Piece], now: dict[str, Piece], locked: list[Track]) -> list[str]:
         """Which markers are gone since the gaps were closed, and which do not mark the same as before."""
-        locked = self._locked(self._all_tracks())
         pieces = sorted((p for p in before.values() if p.id in now and p.track not in locked), key=lambda p: p.start)
         if not pieces:
             return []

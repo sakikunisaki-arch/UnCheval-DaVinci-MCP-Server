@@ -1,6 +1,6 @@
 """End-to-end stdio MCP verification against a live DaVinci Resolve Studio instance.
 
-Performs read checks plus non-destructive write/rollback checks (adds and deletes a test marker).
+Creates and deletes timelines and a marker. Use only with a disposable test project.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ def parse_tool_json(result) -> dict:
 
 
 async def run_verification() -> None:
+    if os.environ.get("RESOLVE_MCP_ALLOW_WRITE") != "1":
+        raise SystemExit("Open a test project and set RESOLVE_MCP_ALLOW_WRITE=1 for this live write test.")
     server_params = StdioServerParameters(
         command=str(VENV_PYTHON),
         args=["-m", "uncheval_davinci_mcp_server"],

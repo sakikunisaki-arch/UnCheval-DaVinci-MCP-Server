@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
@@ -70,7 +70,8 @@ class ProjectState:
 
     settings: dict[str, Any]
     timeline_ids: frozenset[str]
-    current_timeline: Any
+    current_id: str | None
+    current_timeline: Any = field(compare=False)  # Resolve can return a new handle for the same ID.
 
     @property
     def size(self) -> tuple[int, int]:
@@ -78,6 +79,27 @@ class ProjectState:
             int(self.settings.get("timelineResolutionWidth") or 1920),
             int(self.settings.get("timelineResolutionHeight") or 1080),
         )
+
+
+def track_count(timeline: Any, kind: str) -> int:
+    count = timeline.GetTrackCount(kind)
+    if type(count) is not int or count < 0:
+        raise ValueError(f"Could not read the number of {kind} tracks.")
+    return count
+
+
+def track_items(timeline: Any, kind: str, index: int, count: int) -> list[Any]:
+    """Resolve can return None for both an empty track and a failed read."""
+    items = timeline.GetItemListInTrack(kind, index)
+    if items is None:
+        uid = timeline.GetUniqueId()
+        items = timeline.GetItemListInTrack(kind, index)
+        if (not isinstance(uid, str) or not uid.strip() or not 1 <= index <= count
+                or track_count(timeline, kind) != count or timeline.GetUniqueId() != uid):
+            raise ValueError(f"Could not read the clips on {kind} {index}.")
+        if items is None:
+            return []
+    return items
 
 
 class ResolveClient:
@@ -88,13 +110,22 @@ class ResolveClient:
     PAUSE = 0.3
 
     def __init__(self) -> None:
+        self.allow_write = os.environ.get("RESOLVE_MCP_ALLOW_WRITE") == "1"
         self._dvr_module: Any = None
         self._resolve: Any = None
         self._changed_at = -math.inf
+        self.change_pending = False
+
+    def require_write(self) -> None:
+        if not self.allow_write:
+            raise PermissionError("This server is read-only. Nothing was changed.")
 
     def change(self, call: Callable[..., Any], *args: Any) -> Any:
         """Make one change in Resolve, with a pause after the one before."""
+        self.require_write()
         self.settle()
+        # Resolve may apply the change even if the call never returns a reply.
+        self.change_pending = True
         try:
             return call(*args)
         finally:
@@ -406,9 +437,9 @@ class ResolveClient:
     def find_timeline_item(self, timeline: Any, item_id: str) -> tuple[Any, str, int]:
         """Find a TimelineItem by UniqueId across all tracks."""
         for track_type in VALID_TRACK_TYPES:
-            track_count = timeline.GetTrackCount(track_type) or 0
-            for track_index in range(1, track_count + 1):
-                for item in timeline.GetItemListInTrack(track_type, track_index) or []:
+            count = track_count(timeline, track_type)
+            for track_index in range(1, count + 1):
+                for item in track_items(timeline, track_type, track_index, count):
                     if safe_call(item, "GetUniqueId", "") == item_id:
                         return item, track_type, track_index
         raise ResolveNotFoundError(
@@ -627,6 +658,7 @@ class ResolveClient:
         mp = self.get_media_pool()
         stand_in: Any = None
         tl: Any = None
+        import_returned = discarded = False
         try:
             if not any(follows_project(t) for t in self.iter_timelines()):
                 stand_in = self.change(mp.CreateEmptyTimeline, f"mcp_temp_{uuid.uuid4().hex[:8]}")
@@ -645,6 +677,7 @@ class ResolveClient:
                     path,
                     {"timelineName": name, "importSourceClips": False, "sourceClipsFolders": [mp.GetRootFolder()]},
                 )
+            import_returned = True
             if imported is None or safe_call(imported, "GetUniqueId", "") in known:
                 raise RuntimeError(f"Resolve could not create timeline '{name}'.")
             tl = imported
@@ -661,29 +694,48 @@ class ResolveClient:
             return tl
         except Exception:
             self.discard_timeline(tl, before)
+            discarded = True
             raise
         finally:
             if stand_in is not None:
                 self.change(mp.DeleteTimelines, [stand_in])
             self.restore_project_settings(before)
+            # An import with a lost reply may still be in flight.
+            if discarded and import_returned:
+                self._check_rollback(before)
 
     # ------------------------------------------------------------------
     # Checking and undoing a new timeline
     # ------------------------------------------------------------------
     def timeline_ids(self) -> frozenset[str]:
-        return frozenset(safe_call(tl, "GetUniqueId", "") for tl in self.iter_timelines())
+        project = self.get_project()
+        count = project.GetTimelineCount()
+        if type(count) is not int or count < 0:
+            raise RuntimeError("Could not read the timeline count.")
+        ids = frozenset(project.GetTimelineByIndex(i).GetUniqueId() for i in range(1, count + 1))
+        if len(ids) != count or not all(isinstance(uid, str) and uid.strip() for uid in ids):
+            raise RuntimeError("Could not verify the timeline IDs.")
+        return ids
 
     def project_state(self) -> ProjectState:
         project = self.get_project()
-        return ProjectState(
-            settings=dict(project.GetSettings() or {}),
-            timeline_ids=self.timeline_ids(),
-            current_timeline=project.GetCurrentTimeline(),
-        )
+        settings = project.GetSettings()
+        ids = self.timeline_ids()
+        current = project.GetCurrentTimeline()
+        current_id = current.GetUniqueId() if current is not None else None
+        if not settings or (current is not None and current_id not in ids):
+            raise RuntimeError("Could not verify the project state.")
+        return ProjectState(dict(settings), ids, current_id, current)
+
+    def _check_rollback(self, before: ProjectState) -> None:
+        """A failed creation is safe to retry only after verifying the cleanup."""
+        self.settle()
+        if self.project_state() == before:
+            self.change_pending = False
 
     def discard_timeline(self, timeline: Any, before: ProjectState) -> None:
         """Remove a timeline that was just created, if there is one, and go back to the one before."""
-        if timeline is not None and safe_call(timeline, "GetUniqueId", "") not in before.timeline_ids:
+        if timeline is not None and (uid := timeline.GetUniqueId()) and uid not in before.timeline_ids:
             self.change(self.get_media_pool().DeleteTimelines, [timeline])
         if before.current_timeline is not None:
             self.change(self.get_project().SetCurrentTimeline, before.current_timeline)
@@ -703,8 +755,11 @@ class ResolveClient:
         uid = safe_call(timeline, "GetUniqueId", "")
         self.discard_timeline(timeline, before)
         self.restore_project_settings(before)
-        notes = ["The timeline was removed again."] if uid not in self.timeline_ids() else []
-        return " ".join(notes + self.side_effects(before))
+        self.settle()
+        notes = ["The timeline was removed again."] if uid and uid not in self.timeline_ids() else []
+        result = " ".join(notes + self.side_effects(before))
+        self._check_rollback(before)
+        return result
 
     def restore_project_settings(self, before: ProjectState) -> None:
         """Put back every project setting that is different now, as far as Resolve accepts it."""

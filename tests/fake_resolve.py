@@ -51,6 +51,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
 import time
 import unittest
 import xml.etree.ElementTree as ElementTree
@@ -259,8 +260,10 @@ class FakeTimeline:
     def GetTrackCount(self, kind: str) -> int:
         return len(self.tracks[kind])
 
-    def GetItemListInTrack(self, kind: str, index: int) -> list[FakeItem]:
-        return list(self.tracks[kind][index - 1]) if 1 <= index <= len(self.tracks[kind]) else []
+    def GetItemListInTrack(self, kind: str, index: int) -> list[FakeItem] | None:
+        if 1 <= index <= len(self.tracks[kind]):
+            return list(self.tracks[kind][index - 1]) or None
+        return None
 
     def GetTrackSubType(self, kind: str, index: int) -> str:
         return self.audio[index - 1] if kind == "audio" and index <= len(self.audio) else ""
@@ -529,11 +532,11 @@ class FakeItem:
     def GetType(self) -> str:
         return self.kind
 
-    def GetStart(self) -> int:
-        return self.start
+    def GetStart(self, subframe: bool = False) -> float:
+        return self.start if subframe else int(self.start)
 
-    def GetEnd(self) -> int:
-        return self.end
+    def GetEnd(self, subframe: bool = False) -> float:
+        return self.end if subframe else int(self.end)
 
     def GetDuration(self) -> int:
         return self.end - self.start
@@ -901,7 +904,8 @@ class ResolveTest(unittest.TestCase):
         resolve = mock.Mock(spec=["GetVersionString", "GetProjectManager"])
         resolve.GetVersionString.return_value = "21.1.2"
         resolve.GetProjectManager.return_value.GetCurrentProject.return_value = project
-        client = ResolveClient()
+        with mock.patch.dict(os.environ, RESOLVE_MCP_ALLOW_WRITE="1"):
+            client = ResolveClient()
         client._resolve = resolve
         client._load_module = mock.Mock(side_effect=AssertionError("The tests must not connect to Resolve."))
         client.PAUSE = self.pause

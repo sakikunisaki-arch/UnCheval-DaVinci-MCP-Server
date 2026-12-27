@@ -1,6 +1,6 @@
 [project]
 name = "uncheval-davinci-mcp-server"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local MCP server for editing and clip management in DaVinci Resolve Studio, made for UnCheval, Antigravity and LM Studio."
 readme = "README.md"
 license = "MIT"
