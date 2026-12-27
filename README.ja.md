@@ -3,7 +3,7 @@
 [English](README.md) | 日本語
 
 DaVinci Resolve Studio（21 以降）の **編集作業** と **クリップ管理** を行うためのローカル MCP (Model Context Protocol) サーバーです。  
-デスクトップアプリ UnCheval の sibling MCP server です。単独でも、**Antigravity** と **LM Studio**（ローカル LLM）から使えます。
+デスクトップアプリ UnCheval の sibling MCP server です。単独での利用は、**Antigravity**、**LM Studio**（ローカル LLM）、**Claude Code アプリ**、**Codex アプリ**、**Strata** で動作確認済みです。
 
 Blackmagic Design とは関係のない、独立したプロジェクトです。DaVinci Resolve は Blackmagic Design の商標です。
 

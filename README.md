@@ -3,7 +3,7 @@
 English | [日本語](README.ja.md)
 
 A local MCP (Model Context Protocol) server for **editing** and **clip management** in DaVinci Resolve Studio (21 or later).
-It is the sibling MCP server of the UnCheval desktop app, and it also works on its own with **Antigravity** and **LM Studio** (local LLMs).
+It is the sibling MCP server of the UnCheval desktop app. The standalone server has been tested with **Antigravity**, **LM Studio** (local LLMs), the **Claude Code app**, the **Codex app**, and **Strata**.
 
 This is an independent project. It is not made, endorsed or supported by Blackmagic Design. DaVinci Resolve is a trademark of Blackmagic Design.
 
