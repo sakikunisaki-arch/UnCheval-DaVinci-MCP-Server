@@ -15,7 +15,7 @@ This is an independent project. It is not made, endorsed or supported by Blackma
 * **Safeguards**: deleting clips from the media pool needs `confirm=True`. Edits that cannot be done are refused beforehand, and results are read back and reported (see [How edits work](#how-edits-work)).
 
 ## Requirements
-1. **DaVinci Resolve Studio** is running. It was checked with 21.1.2 on Windows 11. The locations for macOS and Linux are built in, but have not been tried yet.
+1. **DaVinci Resolve Studio** is running. It was checked with 21.1.2 on Windows 11. With 21.1.2 on macOS 27.2.1, only removing silence and editing clips with changed speed were checked, from the UnCheval chat. The location for Linux is built in too, but has not been tried yet.
 2. In DaVinci Resolve, **Preferences > System > General > External scripting using** is set to **Local**.
 3. [uv](https://docs.astral.sh/uv/). Python 3.12 is used (3.11 also works); uv gets it if you do not have it.
 
@@ -36,7 +36,9 @@ To allow editing, add `"RESOLVE_MCP_ALLOW_WRITE": "1"` to this server's existing
 
 Grant write access only to trusted clients. A model can supply `confirm=True` itself. The server does not ask for human approval. Even in read-only mode, replies may include project names, clip names, metadata and full local media paths. A client using an external LLM may send those replies to its provider. Check the client's model and data sharing settings before connecting.
 
-**Duplicate the timeline before editing and work on the copy.** We have yet to verify in Resolve that removing silence keeps other tracks in sync and that edits preserve existing speed changes. When using UnCheval, check any speed warnings on still images. We have yet to rule out false warnings in Resolve.
+**Duplicate the timeline before editing and work on the copy.** With macOS 27.2.1 and the real Resolve 21.1.2, we checked that removing silence keeps other tracks in sync and that edits preserve existing speed changes. This does not cover every kind of timeline, so check the result in Resolve after an edit.
+
+The UnCheval chat does not support placing or moving still images. Do it in Resolve. We have yet to check whether UnCheval shows false speed warnings when still images are trimmed or deleted. When you ask the UnCheval chat for cuts by speaker, the model guesses who is speaking from what is said, so it may choose another person's words.
 
 ## Tools with writes enabled (23)
 
