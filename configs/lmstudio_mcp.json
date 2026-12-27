@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "UnCheval-DaVinci-MCP-Server": {
+      "command": "C:\\path\\to\\UnCheval-DaVinci-MCP-Server\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "uncheval_davinci_mcp_server"
+      ],
+      "env": {
+        "RESOLVE_SCRIPT_API": "C:\\ProgramData\\Blackmagic Design\\DaVinci Resolve\\Support\\Developer\\Scripting",
+        "RESOLVE_SCRIPT_LIB": "C:\\Program Files\\Blackmagic Design\\DaVinci Resolve\\fusionscript.dll"
+      }
+    }
+  }
+}
