@@ -15,7 +15,7 @@ Blackmagic Design とは関係のない、独立したプロジェクトです�
 * **安全ガード**: メディアプールからのクリップ削除は `confirm=True` が必須です。編集は、できないことを前もって断り、結果を読み戻して知らせます（[編集の動き](#編集の動き)）。
 
 ## 前提条件
-1. **DaVinci Resolve Studio** が起動していること。Windows 11 の 21.1.2 で確かめました。macOS 27.2.1 の 21.1.2 では、UnCheval のチャットから、無音削除と、速度を変えたクリップの編集だけを確かめました。Linux の場所も入れてありますが、動作はまだ確かめていません。
+1. **DaVinci Resolve Studio** が起動していること。Windows 11 の 21.1.2 で確かめました。macOS 27.2.1 の 21.1.2 では、UnCheval のチャットから、無音削除、速度を変えたクリップの編集、話者を指定したカットを確かめました。Linux の場所も入れてありますが、動作はまだ確かめていません。
 2. DaVinci Resolve の **環境設定 (Preferences) > システム (System) > 一般 (General) > 外部スクリプト使用 (External scripting using)** が **`ローカル (Local)`** になっていること。
 3. [uv](https://docs.astral.sh/uv/)。Python は 3.12 を使い（3.11 でも動きます）、なければ uv が用意します。
 
