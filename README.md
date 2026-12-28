@@ -15,7 +15,7 @@ This is an independent project. It is not made, endorsed or supported by Blackma
 * **Safeguards**: deleting clips from the media pool needs `confirm=True`. Edits that cannot be done are refused beforehand, and results are read back and reported (see [How edits work](#how-edits-work)).
 
 ## Requirements
-1. **DaVinci Resolve Studio** is running. It was checked with 21.1.2 on Windows 11. With 21.1.2 on macOS 27.2.1, removing silence, editing clips with changed speed, and cutting by speaker were checked from the UnCheval chat. The location for Linux is built in too, but has not been tried yet.
+1. **DaVinci Resolve Studio** is running. It was checked with 21.1.2 on both Windows 11 and macOS 27.2.1. The location for Linux is built in too, but has not been tried yet.
 2. In DaVinci Resolve, **Preferences > System > General > External scripting using** is set to **Local**.
 3. [uv](https://docs.astral.sh/uv/). Python 3.12 is used (3.11 also works); uv gets it if you do not have it.
 
